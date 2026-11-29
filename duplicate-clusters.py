@@ -18,6 +18,7 @@ import os
 import stat
 import subprocess
 import sys
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from itertools import combinations
 
@@ -257,12 +258,12 @@ def main():
                 right_total += right_count
                 if report:
                     print(f"  {file_size} bytes each")
-                    for path in paths:
-                        if path.startswith(directories[left] + os.sep):
-                            print(f"    {path!r}")
-                    for path in paths:
-                        if path.startswith(directories[right] + os.sep):
-                            print(f"    {path!r}")
+                    for ident in (left, right):
+                        prefix = directories[ident] + os.sep
+                        index = bisect_left(paths, prefix)
+                        while index < len(paths) and paths[index].startswith(prefix):
+                            print(f"    {paths[index]!r}")
+                            index += 1
                 i += 1
                 j += 1
         return size, count, left_total, right_total
@@ -280,14 +281,15 @@ def main():
                 j += 1
             else:
                 prefix = directories[parent] + os.sep
-                for path in groups[parent_id][1]:
-                    if path.startswith(prefix):
-                        remainder = path[len(prefix):]
-                        if os.sep not in remainder:
-                            return False
-                        child = directory_ids[os.path.join(directories[parent],
-                                                           remainder.split(os.sep, 1)[0])]
-                        return overlap(child, other)[2] == parent_total
+                paths = groups[parent_id][1]
+                index = bisect_left(paths, prefix)
+                if index < len(paths) and paths[index].startswith(prefix):
+                    remainder = paths[index][len(prefix):]
+                    if os.sep not in remainder:
+                        return False
+                    child = directory_ids[os.path.join(directories[parent],
+                                                       remainder.split(os.sep, 1)[0])]
+                    return overlap(child, other)[2] == parent_total
                 return False
         return False
 
