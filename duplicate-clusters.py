@@ -2,8 +2,9 @@
 """Report shared file contents between disjoint directory subtrees.
 
 Run: python duplicate-clusters.py ROOT
-Uses jdupes on PATH for ordinary trees. On Windows, trees containing file
-reparse points are compared directly so cloud placeholders are included.
+Uses jdupes on PATH for ordinary trees. On Windows, trees containing reparse
+entries are compared directly so cloud placeholders are included. Directory
+links and junctions are not traversed.
 Reading online-only files can download their content.
 For each pair of disjoint subtrees and each byte-identical content group,
 the number of matching file pairs is the smaller of the two occurrence counts.
@@ -81,27 +82,32 @@ def main():
             duplicate_counts[ident] += count
 
     buckets = {}
-    placeholders = False
+    special_tree = False
     if os.name == "nt":
-        def onerror(error):
-            raise error
+        pending_directories = [root]
+        while pending_directories:
+            with os.scandir(pending_directories.pop()) as entries:
+                for entry in entries:
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        if getattr(info, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C):
+                            special_tree = True
+                        else:
+                            pending_directories.append(entry.path)
+                    elif stat.S_ISREG(info.st_mode):
+                        previous = buckets.get(info.st_size)
+                        if previous is None:
+                            buckets[info.st_size] = entry.path
+                        elif isinstance(previous, str):
+                            buckets[info.st_size] = [previous, entry.path]
+                        else:
+                            previous.append(entry.path)
+                        special_tree |= bool(info.st_file_attributes & 0x441400)
+                    elif stat.S_ISLNK(info.st_mode):
+                        special_tree = True
 
-        for directory, _, files in os.walk(root, onerror=onerror, followlinks=False):
-            for name in files:
-                path = os.path.join(directory, name)
-                info = os.stat(path, follow_symlinks=False)
-                if stat.S_ISREG(info.st_mode):
-                    previous = buckets.get(info.st_size)
-                    if previous is None:
-                        buckets[info.st_size] = path
-                    elif isinstance(previous, str):
-                        buckets[info.st_size] = [previous, path]
-                    else:
-                        previous.append(path)
-                    placeholders |= bool(info.st_file_attributes & 0x441400)
-
-    if placeholders:
-        print("File reparse points found; reading online-only content may download it.",
+    if special_tree:
+        print("Windows reparse entries found; reading online-only content may download it.",
               file=sys.stderr)
 
         def equal(left, right):
