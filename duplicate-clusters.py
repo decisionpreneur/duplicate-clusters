@@ -139,6 +139,10 @@ def main():
             if size == 0:
                 add_group(paths)
                 continue
+            if size <= 131072 and len(paths) == 2:
+                if equal(paths[0], paths[1]):
+                    add_group(paths)
+                continue
             samples = defaultdict(list)
             for path in paths:
                 samples[digest(path, size, True)].append(path)
@@ -146,7 +150,7 @@ def main():
                 if len(candidates) < 2:
                     continue
                 hashes = defaultdict(list)
-                if len(candidates) == 2:
+                if len(candidates) == 2 or size <= 131072:
                     hashes[b""].extend(candidates)
                 else:
                     for path in candidates:
