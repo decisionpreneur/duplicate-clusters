@@ -2,8 +2,11 @@
 """Report shared file contents between disjoint directory subtrees.
 
 Run: python duplicate-clusters.py ROOT
-Requires jdupes on PATH. The input tree is read, never modified.
-The byte count is the size of the matched files on one side, not space savings.
+Requires jdupes on PATH. Reading online-only files can download their content.
+For each pair of disjoint subtrees and each byte-identical content group,
+the number of matching file pairs is the smaller of the two occurrence counts.
+The shared byte count is their size multiplied by that number, summed over all
+groups. Hard links count as paths; shared bytes are not necessarily disk savings.
 """
 
 import os
