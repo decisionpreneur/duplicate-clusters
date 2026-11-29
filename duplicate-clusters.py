@@ -80,7 +80,7 @@ def main():
             memberships[ident].append((group_id, count))
             duplicate_counts[ident] += count
 
-    buckets = defaultdict(list)
+    buckets = {}
     placeholders = False
     if os.name == "nt":
         def onerror(error):
@@ -91,7 +91,13 @@ def main():
                 path = os.path.join(directory, name)
                 info = os.stat(path, follow_symlinks=False)
                 if stat.S_ISREG(info.st_mode):
-                    buckets[info.st_size].append(path)
+                    previous = buckets.get(info.st_size)
+                    if previous is None:
+                        buckets[info.st_size] = path
+                    elif isinstance(previous, str):
+                        buckets[info.st_size] = [previous, path]
+                    else:
+                        previous.append(path)
                     placeholders |= bool(info.st_file_attributes & 0x441400)
 
     if placeholders:
@@ -122,7 +128,7 @@ def main():
 
         while buckets:
             size, paths = buckets.popitem()
-            if len(paths) < 2:
+            if isinstance(paths, str):
                 continue
             if size == 0:
                 add_group(paths)
