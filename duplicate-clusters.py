@@ -81,10 +81,9 @@ def main():
     def add_group(group):
         if len(group) < 2:
             return
-        paths = [os.path.normpath(os.fsdecode(item)) for item in group]
-        if not spans_directories(paths):
+        if not spans_directories(os.path.normpath(os.fsdecode(item)) for item in group):
             return
-        paths.sort()
+        paths = sorted(os.path.normpath(os.fsdecode(item)) for item in group)
         direct_paths = Counter(os.path.dirname(path) for path in paths)
         size = os.stat(paths[0]).st_size
         direct = Counter({directory_id(path): count for path, count in direct_paths.items()})
@@ -243,6 +242,8 @@ def main():
                 total[2] += left_count
                 total[3] += right_count
         groups[group_id] = (size, paths)
+        postings.clear()
+        siblings.clear()
 
     queue = [(-size, -count, left, right, 0, left_total, right_total)
              for (left, right), (size, count, left_total, right_total) in seeds.items()
