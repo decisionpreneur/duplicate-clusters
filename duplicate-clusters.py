@@ -63,12 +63,30 @@ def main():
             parent_id = directory_ids[item]
         return parent_id
 
+    def spans_directories(paths):
+        deepest = None
+        for path in paths:
+            parent = os.path.normpath(os.path.dirname(path))
+            if deepest is None:
+                deepest = parent
+            elif parent != deepest:
+                prefix = parent if parent.endswith(os.sep) else parent + os.sep
+                if not deepest.startswith(prefix):
+                    prefix = deepest if deepest.endswith(os.sep) else deepest + os.sep
+                    if not parent.startswith(prefix):
+                        return True
+                    deepest = parent
+        return False
+
     def add_group(group):
         if len(group) < 2:
             return
         paths = sorted(os.path.normpath(os.fsdecode(item)) for item in group)
+        if not spans_directories(paths):
+            return
+        direct_paths = Counter(os.path.dirname(path) for path in paths)
         size = os.stat(paths[0]).st_size
-        direct = Counter(directory_id(os.path.dirname(path)) for path in paths)
+        direct = Counter({directory_id(path): count for path, count in direct_paths.items()})
         postings = Counter()
         for ident, count in direct.items():
             while ident:
@@ -136,6 +154,8 @@ def main():
         while buckets:
             size, paths = buckets.popitem()
             if isinstance(paths, str):
+                continue
+            if not spans_directories(paths):
                 continue
             if size == 0:
                 add_group(paths)
