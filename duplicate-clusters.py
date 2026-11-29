@@ -25,7 +25,9 @@ def main():
     # Directory IDs share parent links rather than repeating ancestor lists.
     directories = [root]
     parents = [0]
+    memberships = [[]]
     directory_ids = {root: 0}
+    groups = []
     pairs = {}
 
     def directory_id(path):
@@ -45,13 +47,14 @@ def main():
             directory_ids[item] = len(directories)
             directories.append(item)
             parents.append(parent_id)
+            memberships.append([])
             parent_id = directory_ids[item]
         return parent_id
 
     def add_group(group):
         if len(group) < 2:
             return
-        paths = [os.path.normpath(os.fsdecode(item)) for item in group]
+        paths = sorted(os.path.normpath(os.fsdecode(item)) for item in group)
         size = os.stat(paths[0]).st_size
         direct = Counter(directory_id(os.path.dirname(path)) for path in paths)
         postings = Counter()
@@ -60,6 +63,7 @@ def main():
                 postings[ident] += count
                 ident = parents[ident]
         ids = sorted(postings)
+        retained = False
         for offset, left in enumerate(ids):
             left_path = directories[left]
             for right in ids[offset + 1:]:
@@ -68,6 +72,12 @@ def main():
                         right_path.startswith(left_path + os.sep)):
                     continue
                 matches = min(postings[left], postings[right])
+                if not retained:
+                    group_id = len(groups)
+                    groups.append((size, paths))
+                    for ident in ids:
+                        memberships[ident].append(group_id)
+                    retained = True
                 total = pairs.setdefault((left, right), [0, 0])
                 total[0] += size * matches
                 total[1] += matches
@@ -116,6 +126,22 @@ def main():
             print(f"{size} shared bytes; {count} matching file pairs")
             print(repr(directories[left]))
             print(repr(directories[right]))
+            left_groups = memberships[left]
+            right_groups = memberships[right]
+            i = j = 0
+            while i < len(left_groups) and j < len(right_groups):
+                if left_groups[i] < right_groups[j]:
+                    i += 1
+                elif right_groups[j] < left_groups[i]:
+                    j += 1
+                else:
+                    file_size, paths = groups[left_groups[i]]
+                    left_paths = (p for p in paths if p.startswith(directories[left] + os.sep))
+                    right_paths = (p for p in paths if p.startswith(directories[right] + os.sep))
+                    for left_file, right_file in zip(left_paths, right_paths):
+                        print(f"  {file_size} bytes: {left_file!r} = {right_file!r}")
+                    i += 1
+                    j += 1
             print()
 
 
