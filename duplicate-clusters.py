@@ -2,9 +2,9 @@
 """Report shared file contents between disjoint directory subtrees.
 
 Run: python duplicate-clusters.py ROOT
-Uses jdupes on PATH for ordinary trees. On Windows, trees containing reparse
-entries are compared directly so cloud placeholders are included. Directory
-links and junctions are not traversed.
+Uses jdupes on PATH on Unix-like systems. On Windows, directory-aware size
+filtering precedes content comparison and includes cloud placeholders.
+Directory links and junctions are not traversed.
 Reading online-only files can download their content.
 For each pair of disjoint subtrees and each byte-identical content group,
 the number of matching file pairs is the smaller of the two occurrence counts.
@@ -102,7 +102,7 @@ def main():
             duplicate_counts[ident] += count
 
     buckets = {}
-    special_tree = False
+    placeholders = False
     if os.name == "nt":
         pending_directories = [root]
         while pending_directories:
@@ -110,9 +110,7 @@ def main():
                 for entry in entries:
                     info = entry.stat(follow_symlinks=False)
                     if stat.S_ISDIR(info.st_mode):
-                        if getattr(info, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C):
-                            special_tree = True
-                        else:
+                        if getattr(info, "st_reparse_tag", 0) not in (0xA0000003, 0xA000000C):
                             pending_directories.append(entry.path)
                     elif stat.S_ISREG(info.st_mode):
                         previous = buckets.get(info.st_size)
@@ -122,13 +120,12 @@ def main():
                             buckets[info.st_size] = [previous, entry.path]
                         else:
                             previous.append(entry.path)
-                        special_tree |= bool(info.st_file_attributes & 0x441400)
-                    elif stat.S_ISLNK(info.st_mode):
-                        special_tree = True
+                        placeholders |= bool(info.st_file_attributes & 0x441400)
 
-    if special_tree:
-        print("Windows reparse entries found; reading online-only content may download it.",
-              file=sys.stderr)
+    if os.name == "nt":
+        if placeholders:
+            print("Windows reparse files found; reading online-only content may download it.",
+                  file=sys.stderr)
 
         def equal(left, right):
             with open(left, "rb") as a, open(right, "rb") as b:
