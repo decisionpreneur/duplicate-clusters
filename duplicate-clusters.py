@@ -202,13 +202,16 @@ def main():
         for entries in siblings.values():
             for (left, left_count), (right, right_count) in combinations(sorted(entries), 2):
                 matches = min(left_count, right_count)
-                total = seeds.setdefault((left, right), [0, 0])
+                total = seeds.setdefault((left, right), [0, 0, 0, 0])
                 total[0] += size * matches
                 total[1] += matches
+                total[2] += left_count
+                total[3] += right_count
         groups[group_id] = (size, paths)
 
-    queue = [(-size, -count, left, right, 0)
-             for (left, right), (size, count) in seeds.items() if count >= 2]
+    queue = [(-size, -count, left, right, 0, left_total, right_total)
+             for (left, right), (size, count, left_total, right_total) in seeds.items()
+             if count >= 2]
     heapq.heapify(queue)
     del seeds
 
@@ -221,7 +224,7 @@ def main():
         left_groups = memberships[left]
         right_groups = memberships[right]
         i = j = 0
-        size = count = 0
+        size = count = left_total = right_total = 0
         while i < len(left_groups) and j < len(right_groups):
             left_id, left_count = left_groups[i]
             right_id, right_count = right_groups[j]
@@ -234,6 +237,8 @@ def main():
                 matches = min(left_count, right_count)
                 size += file_size * matches
                 count += matches
+                left_total += left_count
+                right_total += right_count
                 if report:
                     print(f"  {file_size} bytes each")
                     for path in paths:
@@ -244,20 +249,47 @@ def main():
                             print(f"    {path!r}")
                 i += 1
                 j += 1
-        return size, count
+        return size, count, left_total, right_total
+
+    def covered_by_child(parent, other, parent_total):
+        parent_groups = memberships[parent]
+        other_groups = memberships[other]
+        i = j = 0
+        while i < len(parent_groups) and j < len(other_groups):
+            parent_id = parent_groups[i][0]
+            other_id = other_groups[j][0]
+            if parent_id < other_id:
+                i += 1
+            elif other_id < parent_id:
+                j += 1
+            else:
+                prefix = directories[parent] + os.sep
+                for path in groups[parent_id][1]:
+                    if path.startswith(prefix):
+                        remainder = path[len(prefix):]
+                        if os.sep not in remainder:
+                            return False
+                        child = directory_ids[os.path.join(directories[parent],
+                                                           remainder.split(os.sep, 1)[0])]
+                        return overlap(child, other)[2] == parent_total
+                return False
+        return False
 
     def push(left, right, phase):
         if duplicate_counts[left] < 2 or duplicate_counts[right] < 2:
             return
-        size, count = overlap(left, right)
+        size, count, left_total, right_total = overlap(left, right)
         if count >= 2:
-            heapq.heappush(queue, (-size, -count, left, right, phase))
+            heapq.heappush(queue, (-size, -count, left, right, phase,
+                                   left_total, right_total))
 
     # Descend the left subtree first, then the right. This gives each pair a
     # unique path from its seed; a child's overlap cannot exceed its parent's.
     while queue:
-        negative_size, negative_count, left, right, phase = heapq.heappop(queue)
-        if left not in equivalent and right not in equivalent:
+        negative_size, negative_count, left, right, phase, left_total, right_total = heapq.heappop(queue)
+        if (left not in equivalent and right not in equivalent and
+                not covered_by_child(left, right, left_total) and
+                not covered_by_child(right, left, right_total)):
             print(f"{-negative_size} shared bytes; {-negative_count} matching file pairs", flush=True)
             print(repr(directories[left]))
             print(repr(directories[right]))
