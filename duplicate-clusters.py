@@ -26,6 +26,7 @@ def main():
     directories = [root]
     parents = [0]
     memberships = [[]]
+    duplicate_counts = [0]
     directory_ids = {root: 0}
     groups = []
     pairs = {}
@@ -48,6 +49,7 @@ def main():
             directories.append(item)
             parents.append(parent_id)
             memberships.append([])
+            duplicate_counts.append(0)
             parent_id = directory_ids[item]
         return parent_id
 
@@ -77,6 +79,7 @@ def main():
                     groups.append((size, paths))
                     for ident in ids:
                         memberships[ident].append(group_id)
+                        duplicate_counts[ident] += postings[ident]
                     retained = True
                 total = pairs.setdefault((left, right), [0, 0])
                 total[0] += size * matches
@@ -118,11 +121,20 @@ def main():
     finally:
         process.stdout.close()
 
+    redundant = set()
+    for (left, right), total in pairs.items():
+        for child, other in ((left, right), (right, left)):
+            parent = parents[child]
+            if parent and duplicate_counts[parent] == duplicate_counts[child]:
+                broader = tuple(sorted((parent, other)))
+                if pairs.get(broader) == total:
+                    redundant.add(broader)
+
     for (left, right), (size, count) in sorted(
         pairs.items(), key=lambda item: (-item[1][0], -item[1][1],
                                          directories[item[0][0]], directories[item[0][1]])
     ):
-        if count >= 2:
+        if count >= 2 and (left, right) not in redundant:
             print(f"{size} shared bytes; {count} matching file pairs")
             print(repr(directories[left]))
             print(repr(directories[right]))
@@ -136,10 +148,13 @@ def main():
                     j += 1
                 else:
                     file_size, paths = groups[left_groups[i]]
-                    left_paths = (p for p in paths if p.startswith(directories[left] + os.sep))
-                    right_paths = (p for p in paths if p.startswith(directories[right] + os.sep))
-                    for left_file, right_file in zip(left_paths, right_paths):
-                        print(f"  {file_size} bytes: {left_file!r} = {right_file!r}")
+                    print(f"  {file_size} bytes each")
+                    for path in paths:
+                        if path.startswith(directories[left] + os.sep):
+                            print(f"    {path!r}")
+                    for path in paths:
+                        if path.startswith(directories[right] + os.sep):
+                            print(f"    {path!r}")
                     i += 1
                     j += 1
             print()
