@@ -12,6 +12,7 @@ groups. Hard links count as paths; shared bytes are not necessarily disk savings
 """
 
 import hashlib
+import heapq
 import os
 import stat
 import subprocess
@@ -30,12 +31,11 @@ def main():
     # Directory IDs share parent links rather than repeating ancestor lists.
     directories = [root]
     parents = [0]
+    children = [[]]
     memberships = [[]]
     duplicate_counts = [0]
     directory_ids = {root: 0}
     groups = []
-    pairs = {}
-    zero_paths = None
 
     def directory_id(path):
         path = os.path.normpath(path)
@@ -54,45 +54,31 @@ def main():
             directory_ids[item] = len(directories)
             directories.append(item)
             parents.append(parent_id)
+            children.append([])
+            children[parent_id].append(directory_ids[item])
             memberships.append([])
             duplicate_counts.append(0)
             parent_id = directory_ids[item]
         return parent_id
 
     def add_group(group):
-        nonlocal zero_paths
         if len(group) < 2:
             return
         paths = sorted(os.path.normpath(os.fsdecode(item)) for item in group)
         size = os.stat(paths[0]).st_size
-        if size == 0:
-            zero_paths = paths
-            return
         direct = Counter(directory_id(os.path.dirname(path)) for path in paths)
         postings = Counter()
         for ident, count in direct.items():
             while ident:
                 postings[ident] += count
                 ident = parents[ident]
-        ids = sorted(postings)
-        retained = False
-        for left, right in combinations(ids, 2):
-            left_path = directories[left]
-            right_path = directories[right]
-            if (left_path.startswith(right_path + os.sep) or
-                    right_path.startswith(left_path + os.sep)):
-                continue
-            matches = min(postings[left], postings[right])
-            if not retained:
-                group_id = len(groups)
-                groups.append((size, paths))
-                for ident in ids:
-                    memberships[ident].append(group_id)
-                    duplicate_counts[ident] += postings[ident]
-                retained = True
-            total = pairs.setdefault((left, right), [0, 0])
-            total[0] += size * matches
-            total[1] += matches
+        if not postings:
+            return
+        group_id = len(groups)
+        groups.append((size, paths, postings))
+        for ident, count in postings.items():
+            memberships[ident].append((group_id, count))
+            duplicate_counts[ident] += count
 
     buckets = defaultdict(list)
     placeholders = False
@@ -204,77 +190,84 @@ def main():
         finally:
             process.stdout.close()
 
-    zero_postings = Counter()
-    if zero_paths:
-        direct = Counter(directory_id(os.path.dirname(path)) for path in zero_paths)
-        for ident, count in direct.items():
-            while ident:
-                zero_postings[ident] += count
-                ident = parents[ident]
-        group_id = len(groups)
-        groups.append((0, zero_paths))
-        for ident, count in zero_postings.items():
-            memberships[ident].append(group_id)
-            duplicate_counts[ident] += count
-        for (left, right), total in pairs.items():
-            total[1] += min(zero_postings[left], zero_postings[right])
+    # Every disjoint pair belongs to exactly one pair of sibling subtrees at
+    # its lowest common ancestor. Seed only those sibling pairs.
+    seeds = {}
+    for group_id in range(len(groups)):
+        size, paths, postings = groups[group_id]
+        siblings = defaultdict(list)
+        for ident, count in postings.items():
+            if duplicate_counts[ident] >= 2:
+                siblings[parents[ident]].append((ident, count))
+        for entries in siblings.values():
+            for (left, left_count), (right, right_count) in combinations(sorted(entries), 2):
+                matches = min(left_count, right_count)
+                total = seeds.setdefault((left, right), [0, 0])
+                total[0] += size * matches
+                total[1] += matches
+        groups[group_id] = (size, paths)
 
-    redundant = set()
-    for (left, right), total in pairs.items():
-        for child, other in ((left, right), (right, left)):
-            parent = parents[child]
-            if parent and duplicate_counts[parent] == duplicate_counts[child]:
-                broader = tuple(sorted((parent, other)))
-                if pairs.get(broader) == total:
-                    redundant.add(broader)
-
-    def print_pair(left, right, size, count):
-        print(f"{size} shared bytes; {count} matching file pairs")
-        print(repr(directories[left]))
-        print(repr(directories[right]))
-        left_groups = memberships[left]
-        right_groups = memberships[right]
-        i = j = 0
-        while i < len(left_groups) and j < len(right_groups):
-            if left_groups[i] < right_groups[j]:
-                i += 1
-            elif right_groups[j] < left_groups[i]:
-                j += 1
-            else:
-                file_size, paths = groups[left_groups[i]]
-                print(f"  {file_size} bytes each")
-                for path in paths:
-                    if path.startswith(directories[left] + os.sep):
-                        print(f"    {path!r}")
-                for path in paths:
-                    if path.startswith(directories[right] + os.sep):
-                        print(f"    {path!r}")
-                i += 1
-                j += 1
-        print()
-
-    for (left, right), (size, count) in sorted(
-        pairs.items(), key=lambda item: (-item[1][0], -item[1][1],
-                                         directories[item[0][0]], directories[item[0][1]])
-    ):
-        if count >= 2 and (left, right) not in redundant:
-            print_pair(left, right, size, count)
+    queue = [(-size, -count, left, right, 0)
+             for (left, right), (size, count) in seeds.items() if count >= 2]
+    heapq.heapify(queue)
+    del seeds
 
     equivalent = {
         parents[ident] for ident in range(1, len(directories))
         if parents[ident] and duplicate_counts[parents[ident]] == duplicate_counts[ident]
     }
-    zero_ids = sorted(ident for ident, count in zero_postings.items()
-                      if count >= 2 and ident not in equivalent)
-    for left, right in combinations(zero_ids, 2):
-        if (left, right) in pairs:
-            continue
-        left_path, right_path = directories[left], directories[right]
-        if (left_path.startswith(right_path + os.sep) or
-                right_path.startswith(left_path + os.sep)):
-            continue
-        count = min(zero_postings[left], zero_postings[right])
-        print_pair(left, right, 0, count)
+
+    def overlap(left, right, report=False):
+        left_groups = memberships[left]
+        right_groups = memberships[right]
+        i = j = 0
+        size = count = 0
+        while i < len(left_groups) and j < len(right_groups):
+            left_id, left_count = left_groups[i]
+            right_id, right_count = right_groups[j]
+            if left_id < right_id:
+                i += 1
+            elif right_id < left_id:
+                j += 1
+            else:
+                file_size, paths = groups[left_id]
+                matches = min(left_count, right_count)
+                size += file_size * matches
+                count += matches
+                if report:
+                    print(f"  {file_size} bytes each")
+                    for path in paths:
+                        if path.startswith(directories[left] + os.sep):
+                            print(f"    {path!r}")
+                    for path in paths:
+                        if path.startswith(directories[right] + os.sep):
+                            print(f"    {path!r}")
+                i += 1
+                j += 1
+        return size, count
+
+    def push(left, right, phase):
+        if duplicate_counts[left] < 2 or duplicate_counts[right] < 2:
+            return
+        size, count = overlap(left, right)
+        if count >= 2:
+            heapq.heappush(queue, (-size, -count, left, right, phase))
+
+    # Descend the left subtree first, then the right. This gives each pair a
+    # unique path from its seed; a child's overlap cannot exceed its parent's.
+    while queue:
+        negative_size, negative_count, left, right, phase = heapq.heappop(queue)
+        if left not in equivalent and right not in equivalent:
+            print(f"{-negative_size} shared bytes; {-negative_count} matching file pairs", flush=True)
+            print(repr(directories[left]))
+            print(repr(directories[right]))
+            overlap(left, right, report=True)
+            print()
+        if phase == 0:
+            for ident in children[left]:
+                push(ident, right, 0)
+        for ident in children[right]:
+            push(left, ident, 1)
 
 
 if __name__ == "__main__":
