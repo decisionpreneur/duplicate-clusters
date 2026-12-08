@@ -500,6 +500,7 @@ def main():
                 j += 1
         if report and one_object_bytes:
             print(f"  {one_object_bytes} logical bytes already share one local object per content group")
+            print(f"  {size - one_object_bytes} shared logical bytes remain outside those groups")
         return size, count, left_total, right_total
 
     def covered_by_child(parent, other, parent_total):
