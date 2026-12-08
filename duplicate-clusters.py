@@ -10,6 +10,8 @@ For each pair of disjoint subtrees and each byte-identical content group,
 the number of matching file pairs is the smaller of the two occurrence counts.
 The shared byte count is their size multiplied by that number, summed over all
 groups. Hard links count as paths; shared bytes are not necessarily disk savings.
+Only clusters with a positive shared byte count are reported; empty files
+still contribute to their matching file counts.
 """
 
 import hashlib
@@ -251,29 +253,40 @@ def main():
     # Every disjoint pair belongs to exactly one pair of sibling subtrees at
     # its lowest common ancestor. Seed only those sibling pairs.
     seeds = {}
+    empty_postings = []
     for group_id in range(len(groups)):
         size, paths, postings = groups[group_id]
-        siblings = defaultdict(list)
-        for ident, count in postings.items():
-            if duplicate_counts[ident] >= 2:
-                siblings[parents[ident]].append((ident, count))
-        for entries in siblings.values():
-            for (left, left_count), (right, right_count) in combinations(sorted(entries), 2):
-                matches = min(left_count, right_count)
-                total = seeds.setdefault((left, right), [0, 0, 0, 0])
-                total[0] += size * matches
-                total[1] += matches
-                total[2] += left_count
-                total[3] += right_count
+        if size:
+            siblings = defaultdict(list)
+            for ident, count in postings.items():
+                if duplicate_counts[ident] >= 2:
+                    siblings[parents[ident]].append((ident, count))
+            for entries in siblings.values():
+                for (left, left_count), (right, right_count) in combinations(sorted(entries), 2):
+                    matches = min(left_count, right_count)
+                    total = seeds.setdefault((left, right), [0, 0, 0, 0])
+                    total[0] += size * matches
+                    total[1] += matches
+                    total[2] += left_count
+                    total[3] += right_count
+            postings.clear()
+        else:
+            empty_postings.append(postings)
         groups[group_id] = (size, paths)
-        postings.clear()
-        siblings.clear()
 
-    queue = [(-size, -count, left, right, 0, left_total, right_total)
-             for (left, right), (size, count, left_total, right_total) in seeds.items()
-             if count >= 2]
+    queue = []
+    for (left, right), (size, count, left_total, right_total) in seeds.items():
+        for postings in empty_postings:
+            left_count = postings.get(left, 0)
+            right_count = postings.get(right, 0)
+            if left_count and right_count:
+                count += min(left_count, right_count)
+                left_total += left_count
+                right_total += right_count
+        if count >= 2:
+            queue.append((-size, -count, left, right, 0, left_total, right_total))
     heapq.heapify(queue)
-    del seeds
+    del seeds, empty_postings
 
     equivalent = {
         parents[ident] for ident in range(1, len(directories))
@@ -340,7 +353,7 @@ def main():
         if duplicate_counts[left] < 2 or duplicate_counts[right] < 2:
             return
         size, count, left_total, right_total = overlap(left, right)
-        if count >= 2:
+        if size and count >= 2:
             heapq.heappush(queue, (-size, -count, left, right, phase,
                                    left_total, right_total))
 
@@ -351,7 +364,7 @@ def main():
         if (left not in equivalent and right not in equivalent and
                 not covered_by_child(left, right, left_total) and
                 not covered_by_child(right, left, right_total)):
-            print(f"{-negative_size} shared bytes; {-negative_count} matching file pairs", flush=True)
+            print(f"{-negative_size} shared logical bytes; {-negative_count} matching file pairs", flush=True)
             print(repr(directories[left]))
             print(repr(directories[right]))
             overlap(left, right, report=True)
