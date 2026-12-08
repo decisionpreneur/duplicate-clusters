@@ -318,7 +318,7 @@ def main():
         left_groups = memberships[left]
         right_groups = memberships[right]
         i = j = 0
-        size = count = left_total = right_total = 0
+        size = count = left_total = right_total = one_object_bytes = 0
         while i < len(left_groups) and j < len(right_groups):
             left_id, left_count = left_groups[i]
             right_id, right_count = right_groups[j]
@@ -335,6 +335,8 @@ def main():
                 right_total += right_count
                 if report:
                     status = single_file_object(left_id, paths)
+                    if status:
+                        one_object_bytes += file_size * matches
                     suffix = " (one local file object)" if status else (
                         " (local file identity unavailable)" if status is None else "")
                     print(f"  {file_size} bytes each{suffix}")
@@ -346,6 +348,8 @@ def main():
                             index += 1
                 i += 1
                 j += 1
+        if report and one_object_bytes:
+            print(f"  {one_object_bytes} logical bytes already share one local object per content group")
         return size, count, left_total, right_total
 
     def covered_by_child(parent, other, parent_total):
