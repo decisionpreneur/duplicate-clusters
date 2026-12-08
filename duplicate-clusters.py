@@ -11,8 +11,8 @@ the number of matching file pairs is the smaller of the two occurrence counts.
 The shared byte count is their size multiplied by that number, summed over all
 groups. Hard links count as paths; shared bytes are not necessarily disk savings.
 Only clusters with a positive shared byte count are reported; empty files
-still contribute to their matching file counts. A group whose paths all refer
-to one local file object is labelled accordingly.
+still contribute to their matching file counts. A group is labelled when its
+paths in both reported subtrees refer to one local file object.
 Unreadable paths are reported, and the process exits unsuccessfully after
 reporting the groups established from readable paths.
 """
@@ -25,7 +25,7 @@ import subprocess
 import sys
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from itertools import combinations
+from itertools import chain, combinations
 
 
 class FileAccessError(Exception):
@@ -408,25 +408,28 @@ def main():
         if parents[ident] and duplicate_counts[parents[ident]] == duplicate_counts[ident]
     }
 
-    object_status = {}
+    def subtree_paths(ident, paths):
+        prefix = directories[ident] + os.sep
+        index = bisect_left(paths, prefix)
+        while index < len(paths) and paths[index].startswith(prefix):
+            yield paths[index]
+            index += 1
 
-    def single_file_object(group_id, paths):
-        if group_id not in object_status:
-            try:
-                first = os.stat(paths[0], follow_symlinks=False)
-                identity = (first.st_dev, first.st_ino)
-                same = bool(first.st_ino and first.st_nlink >= len(paths))
-                if same:
-                    for path in paths[1:]:
-                        info = os.stat(path, follow_symlinks=False)
-                        if (info.st_dev, info.st_ino) != identity:
-                            same = False
-                            break
-                object_status[group_id] = same
-            except OSError as exc:
-                record_failure(exc.filename or paths[0], exc)
-                object_status[group_id] = None
-        return object_status[group_id]
+    def single_file_object(paths, count):
+        first_path = next(paths)
+        try:
+            first = os.stat(first_path, follow_symlinks=False)
+            identity = (first.st_dev, first.st_ino)
+            if not first.st_ino or first.st_nlink < count:
+                return False
+            for path in paths:
+                info = os.stat(path, follow_symlinks=False)
+                if (info.st_dev, info.st_ino) != identity:
+                    return False
+            return True
+        except OSError as exc:
+            record_failure(exc.filename or first_path, exc)
+            return None
 
     def overlap(left, right, report=False):
         left_groups = memberships[left]
@@ -448,18 +451,16 @@ def main():
                 left_total += left_count
                 right_total += right_count
                 if report:
-                    status = single_file_object(left_id, paths)
+                    selected = chain(subtree_paths(left, paths), subtree_paths(right, paths))
+                    status = single_file_object(selected, left_count + right_count)
                     if status:
                         one_object_bytes += file_size * matches
                     suffix = " (one local file object)" if status else (
                         " (local file identity unavailable)" if status is None else "")
                     print(f"  {file_size} bytes each{suffix}")
                     for ident in (left, right):
-                        prefix = directories[ident] + os.sep
-                        index = bisect_left(paths, prefix)
-                        while index < len(paths) and paths[index].startswith(prefix):
-                            print(f"    {paths[index]!r}")
-                            index += 1
+                        for path in subtree_paths(ident, paths):
+                            print(f"    {path!r}")
                 i += 1
                 j += 1
         if report and one_object_bytes:
