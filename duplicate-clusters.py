@@ -13,6 +13,8 @@ groups. Hard links count as paths; shared bytes are not necessarily disk savings
 Only clusters with a positive shared byte count are reported; empty files
 still contribute to their matching file counts. A group whose paths all refer
 to one local file object is labelled accordingly.
+Unreadable paths are reported, and the process exits unsuccessfully after
+reporting the groups established from readable paths.
 """
 
 import hashlib
@@ -24,6 +26,13 @@ import sys
 from bisect import bisect_left
 from collections import Counter, defaultdict
 from itertools import combinations
+
+
+class FileAccessError(Exception):
+    def __init__(self, path, error):
+        super().__init__(str(error))
+        self.path = path
+        self.error = error
 
 
 def main():
@@ -41,6 +50,13 @@ def main():
     duplicate_counts = [0]
     directory_ids = {root: 0}
     groups = []
+    failures = {}
+    jdupes_status = 0
+
+    def record_failure(path, error):
+        if path not in failures:
+            failures[path] = str(error)
+            print(f"Cannot read {path!r}: {error}", file=sys.stderr)
 
     def directory_id(path):
         path = os.path.normpath(path)
@@ -84,11 +100,18 @@ def main():
     def add_group(group):
         if len(group) < 2:
             return
-        if not spans_directories(os.path.normpath(os.fsdecode(item)) for item in group):
-            return
         paths = sorted(os.path.normpath(os.fsdecode(item)) for item in group)
+        if not spans_directories(paths):
+            return
+        while paths:
+            try:
+                size = os.stat(paths[0]).st_size
+                break
+            except OSError as exc:
+                record_failure(paths.pop(0), exc)
+        if len(paths) < 2 or not spans_directories(paths):
+            return
         direct_paths = Counter(os.path.dirname(path) for path in paths)
-        size = os.stat(paths[0]).st_size
         direct = Counter({directory_id(path): count for path, count in direct_paths.items()})
         postings = Counter()
         for ident, count in direct.items():
@@ -108,47 +131,70 @@ def main():
     if os.name == "nt":
         pending_directories = [root]
         while pending_directories:
-            with os.scandir(pending_directories.pop()) as entries:
-                for entry in entries:
-                    info = entry.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode):
-                        if getattr(info, "st_reparse_tag", 0) not in (0xA0000003, 0xA000000C):
-                            pending_directories.append(entry.path)
-                    elif stat.S_ISREG(info.st_mode):
-                        previous = buckets.get(info.st_size)
-                        if previous is None:
-                            buckets[info.st_size] = entry.path
-                        elif isinstance(previous, str):
-                            buckets[info.st_size] = [previous, entry.path]
-                        else:
-                            previous.append(entry.path)
-                        placeholders |= bool(info.st_file_attributes & 0x441400)
+            directory = pending_directories.pop()
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError as exc:
+                            record_failure(entry.path, exc)
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            if getattr(info, "st_reparse_tag", 0) not in (0xA0000003, 0xA000000C):
+                                pending_directories.append(entry.path)
+                        elif stat.S_ISREG(info.st_mode):
+                            previous = buckets.get(info.st_size)
+                            if previous is None:
+                                buckets[info.st_size] = entry.path
+                            elif isinstance(previous, str):
+                                buckets[info.st_size] = [previous, entry.path]
+                            else:
+                                previous.append(entry.path)
+                            placeholders |= bool(info.st_file_attributes & 0x441400)
+            except OSError as exc:
+                record_failure(directory, exc)
 
     if os.name == "nt":
         if placeholders:
             print("Windows reparse files found; reading online-only content may download it.",
                   file=sys.stderr)
 
+        def opened(path):
+            try:
+                return open(path, "rb")
+            except OSError as exc:
+                raise FileAccessError(path, exc) from exc
+
+        def read(stream, path, length):
+            try:
+                return stream.read(length)
+            except OSError as exc:
+                raise FileAccessError(path, exc) from exc
+
         def equal(left, right):
-            with open(left, "rb") as a, open(right, "rb") as b:
+            with opened(left) as a, opened(right) as b:
                 while True:
-                    chunk = a.read(1024 * 1024)
-                    if chunk != b.read(len(chunk)):
+                    chunk = read(a, left, 1024 * 1024)
+                    if chunk != read(b, right, len(chunk)):
                         return False
                     if not chunk:
-                        return not b.read(1)
+                        return not read(b, right, 1)
 
         def digest(path, size, partial):
             h = hashlib.blake2b()
-            with open(path, "rb") as stream:
-                if partial:
-                    h.update(stream.read(65536))
-                    if size > 65536:
-                        stream.seek(max(65536, size - 65536))
+            try:
+                with open(path, "rb") as stream:
+                    if partial:
                         h.update(stream.read(65536))
-                else:
-                    while chunk := stream.read(1024 * 1024):
-                        h.update(chunk)
+                        if size > 65536:
+                            stream.seek(max(65536, size - 65536))
+                            h.update(stream.read(65536))
+                    else:
+                        while chunk := stream.read(1024 * 1024):
+                            h.update(chunk)
+            except OSError as exc:
+                raise FileAccessError(path, exc) from exc
             return h.digest()
 
         while buckets:
@@ -167,7 +213,11 @@ def main():
             aliases = {}
             linked = {}
             for path in paths:
-                info = os.stat(path, follow_symlinks=False)
+                try:
+                    info = os.stat(path, follow_symlinks=False)
+                except OSError as exc:
+                    record_failure(path, exc)
+                    continue
                 identity = (info.st_dev, info.st_ino) if info.st_ino and info.st_nlink > 1 else None
                 if identity is not None and identity in linked:
                     aliases[linked[identity]].append(path)
@@ -176,19 +226,29 @@ def main():
                     aliases[path] = [path]
                     if identity is not None:
                         linked[identity] = path
-            if len(representatives) == 1:
-                add_group(paths)
+            if len(representatives) < 2:
+                if representatives:
+                    add_group(aliases[representatives[0]])
                 continue
             if size <= 131072 and len(representatives) == 2:
-                if equal(representatives[0], representatives[1]):
-                    add_group(paths)
+                try:
+                    identical = equal(representatives[0], representatives[1])
+                except FileAccessError as exc:
+                    record_failure(exc.path, exc.error)
+                    identical = False
+                if identical:
+                    add_group(aliases[representatives[0]] + aliases[representatives[1]])
                 else:
                     for path in representatives:
                         add_group(aliases[path])
                 continue
             samples = defaultdict(list)
             for path in representatives:
-                samples[digest(path, size, True)].append(path)
+                try:
+                    samples[digest(path, size, True)].append(path)
+                except FileAccessError as exc:
+                    record_failure(exc.path, exc.error)
+                    add_group(aliases[path])
             for candidates in samples.values():
                 if len(candidates) < 2:
                     add_group(aliases[candidates[0]])
@@ -198,18 +258,40 @@ def main():
                     hashes[b""].extend(candidates)
                 else:
                     for path in candidates:
-                        hashes[digest(path, size, False)].append(path)
+                        try:
+                            hashes[digest(path, size, False)].append(path)
+                        except FileAccessError as exc:
+                            record_failure(exc.path, exc.error)
+                            add_group(aliases[path])
                 for same_hash in hashes.values():
                     if len(same_hash) < 2:
                         add_group(aliases[same_hash[0]])
                         continue
                     exact = []
                     for path in same_hash:
-                        for members in exact:
-                            if equal(members[0], path):
+                        index = 0
+                        unmatched = True
+                        while index < len(exact):
+                            members = exact[index]
+                            try:
+                                identical = equal(members[0], path)
+                            except FileAccessError as exc:
+                                record_failure(exc.path, exc.error)
+                                if exc.path == path:
+                                    add_group(aliases[path])
+                                    unmatched = False
+                                    break
+                                failed = members.pop(0)
+                                add_group(aliases[failed])
+                                if not members:
+                                    exact.pop(index)
+                                continue
+                            if identical:
                                 members.append(path)
+                                unmatched = False
                                 break
-                        else:
+                            index += 1
+                        if unmatched:
                             exact.append([path])
                     for members in exact:
                         add_group([path for member in members for path in aliases[member]])
@@ -243,7 +325,8 @@ def main():
             add_group(group)
             status = process.wait()
             if status:
-                raise RuntimeError(f"jdupes exited with status {status}")
+                jdupes_status = status
+                print(f"jdupes exited with status {status}; results are incomplete.", file=sys.stderr)
         except (OSError, ValueError, RuntimeError):
             process.terminate()
             process.wait()
@@ -310,7 +393,7 @@ def main():
                             break
                 object_status[group_id] = same
             except OSError as exc:
-                print(f"Cannot inspect file identity: {exc}", file=sys.stderr)
+                record_failure(exc.filename or paths[0], exc)
                 object_status[group_id] = None
         return object_status[group_id]
 
@@ -402,6 +485,9 @@ def main():
                 push(ident, right, 0)
         for ident in children[right]:
             push(left, ident, 1)
+
+    if failures or jdupes_status:
+        raise SystemExit(f"Unreadable paths: {len(failures)}; jdupes status: {jdupes_status}; results are incomplete.")
 
 
 if __name__ == "__main__":
