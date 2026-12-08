@@ -3,9 +3,9 @@
 
 Run: python duplicate-clusters.py ROOT
 Uses jdupes on PATH on Unix-like systems. On Windows, directory-aware size
-filtering precedes content comparison and includes cloud placeholders.
+filtering precedes content comparison.
 Directory links and junctions are not traversed.
-Reading online-only files can download their content.
+The Windows reader avoids requesting recall and reports unavailable content.
 For each pair of disjoint subtrees and each byte-identical content group,
 the number of matching file pairs is the smaller of the two occurrence counts.
 The shared byte count is their size multiplied by that number, summed over all
@@ -157,12 +157,43 @@ def main():
 
     if os.name == "nt":
         if placeholders:
-            print("Windows reparse files found; reading online-only content may download it.",
-                  file=sys.stderr)
+            print("Windows reparse files found; online-only content is not requested.", file=sys.stderr)
+
+        import ctypes
+        import msvcrt
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel.CreateFileW
+        create_file.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                                ctypes.c_void_p]
+        create_file.restype = ctypes.c_void_p
+        close_handle = kernel.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
 
         def opened(path):
             try:
-                return open(path, "rb")
+                info = os.stat(path, follow_symlinks=False)
+                attributes = info.st_file_attributes
+                if attributes & 0x440000 or (attributes & 0x1000 and attributes & 0x400):
+                    raise OSError("Online-only content requires recall")
+                name = os.path.abspath(path).replace("/", "\\")
+                if len(name) >= 248 and not name.startswith("\\\\?\\"):
+                    name = "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
+                handle = create_file(name, 0x80000000, 7, None, 3, 0x00100000, None)
+                if handle == ctypes.c_void_p(-1).value:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+                except BaseException:
+                    close_handle(handle)
+                    raise
+                try:
+                    return os.fdopen(fd, "rb")
+                except BaseException:
+                    os.close(fd)
+                    raise
             except OSError as exc:
                 raise FileAccessError(path, exc) from exc
 
@@ -184,7 +215,7 @@ def main():
         def digest(path, size, partial):
             h = hashlib.blake2b()
             try:
-                with open(path, "rb") as stream:
+                with opened(path) as stream:
                     if partial:
                         h.update(stream.read(65536))
                         if size > 65536:
