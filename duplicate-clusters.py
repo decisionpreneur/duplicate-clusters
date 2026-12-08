@@ -11,7 +11,8 @@ the number of matching file pairs is the smaller of the two occurrence counts.
 The shared byte count is their size multiplied by that number, summed over all
 groups. Hard links count as paths; shared bytes are not necessarily disk savings.
 Only clusters with a positive shared byte count are reported; empty files
-still contribute to their matching file counts.
+still contribute to their matching file counts. A group whose paths all refer
+to one local file object is labelled accordingly.
 """
 
 import hashlib
@@ -293,6 +294,26 @@ def main():
         if parents[ident] and duplicate_counts[parents[ident]] == duplicate_counts[ident]
     }
 
+    object_status = {}
+
+    def single_file_object(group_id, paths):
+        if group_id not in object_status:
+            try:
+                first = os.stat(paths[0], follow_symlinks=False)
+                identity = (first.st_dev, first.st_ino)
+                same = bool(first.st_ino and first.st_nlink >= len(paths))
+                if same:
+                    for path in paths[1:]:
+                        info = os.stat(path, follow_symlinks=False)
+                        if (info.st_dev, info.st_ino) != identity:
+                            same = False
+                            break
+                object_status[group_id] = same
+            except OSError as exc:
+                print(f"Cannot inspect file identity: {exc}", file=sys.stderr)
+                object_status[group_id] = None
+        return object_status[group_id]
+
     def overlap(left, right, report=False):
         left_groups = memberships[left]
         right_groups = memberships[right]
@@ -313,7 +334,10 @@ def main():
                 left_total += left_count
                 right_total += right_count
                 if report:
-                    print(f"  {file_size} bytes each")
+                    status = single_file_object(left_id, paths)
+                    suffix = " (one local file object)" if status else (
+                        " (local file identity unavailable)" if status is None else "")
+                    print(f"  {file_size} bytes each{suffix}")
                     for ident in (left, right):
                         prefix = directories[ident] + os.sep
                         index = bisect_left(paths, prefix)
