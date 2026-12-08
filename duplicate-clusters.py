@@ -25,6 +25,7 @@ import subprocess
 import sys
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from itertools import chain, combinations
 
 
@@ -228,6 +229,67 @@ def main():
                 raise FileAccessError(path, exc) from exc
             return h.digest()
 
+        def add_exact_groups(paths, aliases):
+            pending = list(paths)
+            known = []
+            while pending or known:
+                if known:
+                    reference, matched, remaining = known[0], known, pending
+                    known = []
+                else:
+                    reference, remaining = pending[0], pending[1:]
+                    matched = [reference]
+                mismatched = []
+                reference_failed = False
+                for offset in range(0, len(remaining), 16):
+                    batch = remaining[offset:offset + 16]
+                    live = list(batch)
+                    try:
+                        with ExitStack() as stack:
+                            source = stack.enter_context(opened(reference))
+                            active = []
+                            for path in batch:
+                                try:
+                                    stream = stack.enter_context(opened(path))
+                                except FileAccessError as exc:
+                                    record_failure(exc.path, exc.error)
+                                    add_group(aliases[path])
+                                    live.remove(path)
+                                else:
+                                    active.append((path, stream))
+                            while active:
+                                chunk = read(source, reference, 1024 * 1024)
+                                survivors = []
+                                for path, stream in active:
+                                    try:
+                                        other = read(stream, path, len(chunk) if chunk else 1)
+                                    except FileAccessError as exc:
+                                        record_failure(exc.path, exc.error)
+                                        add_group(aliases[path])
+                                        live.remove(path)
+                                        stream.close()
+                                        continue
+                                    if chunk and other == chunk:
+                                        survivors.append((path, stream))
+                                    else:
+                                        live.remove(path)
+                                        stream.close()
+                                        if not chunk and not other:
+                                            matched.append(path)
+                                        else:
+                                            mismatched.append(path)
+                                active = survivors
+                    except FileAccessError as exc:
+                        record_failure(exc.path, exc.error)
+                        add_group(aliases[reference])
+                        known = matched[1:]
+                        pending = mismatched + live + remaining[offset + len(batch):]
+                        reference_failed = True
+                        break
+                if not reference_failed:
+                    add_group([path for member in matched for path in aliases[member]])
+                    pending = mismatched
+
         while buckets:
             size, paths = buckets.popitem()
             if isinstance(paths, str):
@@ -298,34 +360,7 @@ def main():
                     if len(same_hash) < 2:
                         add_group(aliases[same_hash[0]])
                         continue
-                    exact = []
-                    for path in same_hash:
-                        index = 0
-                        unmatched = True
-                        while index < len(exact):
-                            members = exact[index]
-                            try:
-                                identical = equal(members[0], path)
-                            except FileAccessError as exc:
-                                record_failure(exc.path, exc.error)
-                                if exc.path == path:
-                                    add_group(aliases[path])
-                                    unmatched = False
-                                    break
-                                failed = members.pop(0)
-                                add_group(aliases[failed])
-                                if not members:
-                                    exact.pop(index)
-                                continue
-                            if identical:
-                                members.append(path)
-                                unmatched = False
-                                break
-                            index += 1
-                        if unmatched:
-                            exact.append([path])
-                    for members in exact:
-                        add_group([path for member in members for path in aliases[member]])
+                    add_exact_groups(same_hash, aliases)
     else:
         del buckets
         try:
