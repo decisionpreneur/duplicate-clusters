@@ -157,15 +157,38 @@ def main():
             if size == 0:
                 add_group(paths)
                 continue
-            if size <= 131072 and len(paths) == 2:
-                if equal(paths[0], paths[1]):
+            # Several names for one file are already byte-identical. Compare
+            # each distinct file object once, then restore every path when
+            # constructing the content group.
+            representatives = []
+            aliases = {}
+            linked = {}
+            for path in paths:
+                info = os.stat(path, follow_symlinks=False)
+                identity = (info.st_dev, info.st_ino) if info.st_ino and info.st_nlink > 1 else None
+                if identity is not None and identity in linked:
+                    aliases[linked[identity]].append(path)
+                else:
+                    representatives.append(path)
+                    aliases[path] = [path]
+                    if identity is not None:
+                        linked[identity] = path
+            if len(representatives) == 1:
+                add_group(paths)
+                continue
+            if size <= 131072 and len(representatives) == 2:
+                if equal(representatives[0], representatives[1]):
                     add_group(paths)
+                else:
+                    for path in representatives:
+                        add_group(aliases[path])
                 continue
             samples = defaultdict(list)
-            for path in paths:
+            for path in representatives:
                 samples[digest(path, size, True)].append(path)
             for candidates in samples.values():
                 if len(candidates) < 2:
+                    add_group(aliases[candidates[0]])
                     continue
                 hashes = defaultdict(list)
                 if len(candidates) == 2 or size <= 131072:
@@ -175,6 +198,7 @@ def main():
                         hashes[digest(path, size, False)].append(path)
                 for same_hash in hashes.values():
                     if len(same_hash) < 2:
+                        add_group(aliases[same_hash[0]])
                         continue
                     exact = []
                     for path in same_hash:
@@ -185,7 +209,7 @@ def main():
                         else:
                             exact.append([path])
                     for members in exact:
-                        add_group(members)
+                        add_group([path for member in members for path in aliases[member]])
     else:
         del buckets
         try:
