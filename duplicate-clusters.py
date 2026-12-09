@@ -10,6 +10,8 @@ For each pair of disjoint subtrees and each byte-identical content group,
 the number of matching file pairs is the smaller of the two occurrence counts.
 The shared byte count is their size multiplied by that number, summed over all
 groups. Hard links count as paths; shared bytes are not necessarily disk savings.
+The report also totals matching logical bytes on each side, including repeated
+occurrences within that side.
 Only clusters with a positive shared byte count are reported; empty files
 still contribute to their matching file counts. A group is labelled when its
 paths in both reported subtrees refer to one local file object.
@@ -471,6 +473,7 @@ def main():
         right_groups = memberships[right]
         i = j = 0
         size = count = left_total = right_total = one_object_bytes = 0
+        left_bytes = right_bytes = 0
         while i < len(left_groups) and j < len(right_groups):
             left_id, left_count = left_groups[i]
             right_id, right_count = right_groups[j]
@@ -486,6 +489,8 @@ def main():
                 left_total += left_count
                 right_total += right_count
                 if report:
+                    left_bytes += file_size * left_count
+                    right_bytes += file_size * right_count
                     selected = chain(subtree_paths(left, paths), subtree_paths(right, paths))
                     status = single_file_object(selected, left_count + right_count)
                     if status:
@@ -498,9 +503,11 @@ def main():
                             print(f"    {path!r}")
                 i += 1
                 j += 1
-        if report and one_object_bytes:
-            print(f"  {one_object_bytes} logical bytes already share one local object per content group")
-            print(f"  {size - one_object_bytes} shared logical bytes remain outside those groups")
+        if report:
+            print(f"  {left_bytes} matching logical bytes on left; {right_bytes} on right")
+            if one_object_bytes:
+                print(f"  {one_object_bytes} logical bytes already share one local object per content group")
+                print(f"  {size - one_object_bytes} shared logical bytes remain outside those groups")
         return size, count, left_total, right_total
 
     def covered_by_child(parent, other, parent_total):
