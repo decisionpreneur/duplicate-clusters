@@ -240,7 +240,8 @@ def main():
                         if stat.S_ISDIR(info.st_mode):
                             if getattr(info, "st_reparse_tag", 0) not in (0xA0000003, 0xA000000C):
                                 pending_directories.append(entry.path)
-                        elif stat.S_ISREG(info.st_mode):
+                        elif (stat.S_ISREG(info.st_mode) and
+                              getattr(info, "st_reparse_tag", 0) != 0xA000001D):
                             previous = buckets.get(info.st_size)
                             if previous is None:
                                 buckets[info.st_size] = entry.path
