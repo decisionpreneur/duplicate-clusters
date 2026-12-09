@@ -2,8 +2,8 @@
 """Report shared file contents between disjoint directory subtrees.
 
 Run: python duplicate-clusters.py ROOT
-Uses jdupes on PATH on Unix-like systems. On Windows, directory-aware size
-filtering precedes content comparison.
+On Unix-like systems other than Cygwin, uses jdupes on PATH. On Windows and
+Cygwin, directory-aware size filtering precedes content comparison.
 Directory links and junctions are not traversed.
 The Windows reader avoids requesting recall and reports unavailable content.
 For each pair of disjoint subtrees and each byte-identical content group,
@@ -11,7 +11,10 @@ the number of matching file pairs is the smaller of the two occurrence counts.
 The shared byte count is their size multiplied by that number, summed over all
 groups. Hard links count as paths; shared bytes are not necessarily disk savings.
 The report also totals matching logical bytes on each side, including repeated
-occurrences within that side.
+occurrences within that side. For distinct matching file objects it reports
+filesystem-reported allocated bytes on each side and, separately, allocated
+bytes in objects whose every hard link is on that side. These allocations are
+not a measurement of freed space.
 Only clusters with a positive shared byte count are reported; empty files
 still contribute to their matching file counts. A group is labelled when its
 paths in both reported subtrees refer to one local file object.
@@ -36,6 +39,96 @@ class FileAccessError(Exception):
         super().__init__(str(error))
         self.path = path
         self.error = error
+
+
+if os.name == "nt":
+    import ctypes
+
+    class _FileStandardInfo(ctypes.Structure):
+        _fields_ = [("allocation", ctypes.c_longlong), ("end", ctypes.c_longlong),
+                    ("links", ctypes.c_uint32), ("deleted", ctypes.c_ubyte),
+                    ("directory", ctypes.c_ubyte)]
+
+    class _FileIdInfo(ctypes.Structure):
+        _fields_ = [("volume", ctypes.c_uint64), ("identifier", ctypes.c_ubyte * 16)]
+
+    class _FileAttributeTagInfo(ctypes.Structure):
+        _fields_ = [("attributes", ctypes.c_uint32), ("tag", ctypes.c_uint32)]
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _open_attributes = _kernel32.CreateFileW
+    _open_attributes.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                                 ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                                 ctypes.c_void_p]
+    _open_attributes.restype = ctypes.c_void_p
+    _query_file_info = _kernel32.GetFileInformationByHandleEx
+    _query_file_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                ctypes.c_uint32]
+    _query_file_info.restype = ctypes.c_int
+    _close_attributes = _kernel32.CloseHandle
+    _close_attributes.argtypes = [ctypes.c_void_p]
+    _close_attributes.restype = ctypes.c_int
+
+    def file_object_info(path):
+        name = os.path.abspath(path).replace("/", "\\")
+        if len(name) >= 248 and not name.startswith("\\\\?\\"):
+            name = "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
+        handle = _open_attributes(name, 0x80, 7, None, 3, 0x300000, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            standard = _FileStandardInfo()
+            identity = _FileIdInfo()
+            attributes = _FileAttributeTagInfo()
+            for kind, info in ((1, standard), (18, identity), (9, attributes)):
+                if not _query_file_info(handle, kind, ctypes.byref(info), ctypes.sizeof(info)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            identifier = bytes(identity.identifier)
+            if (not any(identifier) or standard.links == 0 or standard.allocation < 0 or
+                    standard.deleted or standard.directory or
+                    attributes.tag in (0xA0000003, 0xA000000C)):
+                raise OSError("File object identity or allocation unavailable")
+            return ((identity.volume, identifier), standard.allocation,
+                    standard.links, standard.end)
+        finally:
+            if not _close_attributes(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+else:
+    def file_object_info(path):
+        info = os.stat(path, follow_symlinks=False)
+        blocks = getattr(info, "st_blocks", None)
+        if (not stat.S_ISREG(info.st_mode) or not info.st_ino or info.st_nlink <= 0 or
+                blocks is None or blocks < 0):
+            raise OSError("File object identity or allocation unavailable")
+        block_bytes = 1024 if sys.platform == "cygwin" else 512
+        return (info.st_dev, info.st_ino), blocks * block_bytes, info.st_nlink, info.st_size
+
+
+_cygwin_library = None
+_cygwin_converter = None
+
+
+def cygwin_windows_path(path):
+    global _cygwin_library, _cygwin_converter
+    import ctypes
+
+    if _cygwin_converter is None:
+        library = "cygwin1.dll" if os.uname().sysname.startswith("CYGWIN") else "msys-2.0.dll"
+        _cygwin_library = ctypes.CDLL(library, use_errno=True)
+        _cygwin_converter = _cygwin_library.cygwin_conv_path
+        _cygwin_converter.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                      ctypes.c_size_t]
+        _cygwin_converter.restype = ctypes.c_ssize_t
+    source = ctypes.create_string_buffer(os.fsencode(path))
+    required = _cygwin_converter(1, source, None, 0)
+    if required <= 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), path)
+    result = ctypes.create_string_buffer(required)
+    if _cygwin_converter(1, source, result, required):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), path)
+    return ctypes.wstring_at(ctypes.addressof(result))
 
 
 def main():
@@ -131,7 +224,8 @@ def main():
 
     buckets = {}
     placeholders = False
-    if os.name == "nt":
+    native_no_recall = os.name == "nt" or sys.platform == "cygwin"
+    if native_no_recall:
         pending_directories = [root]
         while pending_directories:
             directory = pending_directories.pop()
@@ -154,18 +248,30 @@ def main():
                                 buckets[info.st_size] = [previous, entry.path]
                             else:
                                 previous.append(entry.path)
-                            placeholders |= bool(info.st_file_attributes & 0x441400)
+                            placeholders |= bool(getattr(info, "st_file_attributes", 0) & 0x441400)
             except OSError as exc:
                 record_failure(directory, exc)
 
-    if os.name == "nt":
+    if native_no_recall:
         if placeholders:
             print("Windows reparse files found; online-only content is not requested.", file=sys.stderr)
 
         import ctypes
-        import msvcrt
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        if os.name == "nt":
+            import msvcrt
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        else:
+            kernel = ctypes.CDLL("kernel32.dll", use_errno=True)
+            get_attributes = kernel.GetFileAttributesW
+            get_attributes.argtypes = [ctypes.c_wchar_p]
+            get_attributes.restype = ctypes.c_uint32
+            get_last_error = kernel.GetLastError
+            get_last_error.restype = ctypes.c_uint32
+            cygwin_windows_path(root)
+            attach_handle = _cygwin_library.cygwin_attach_handle_to_fd
+            attach_handle.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p,
+                                      ctypes.c_int, ctypes.c_uint32]
+            attach_handle.restype = ctypes.c_int
         create_file = kernel.CreateFileW
         create_file.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
                                 ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
@@ -175,22 +281,43 @@ def main():
         close_handle.argtypes = [ctypes.c_void_p]
         close_handle.restype = ctypes.c_int
 
+        def windows_error():
+            if os.name == "nt":
+                return ctypes.WinError(ctypes.get_last_error())
+            error = get_last_error()
+            return OSError(error, "Windows file operation failed")
+
         def opened(path):
             try:
-                info = os.stat(path, follow_symlinks=False)
-                attributes = info.st_file_attributes
-                if attributes & 0x440000 or (attributes & 0x1000 and attributes & 0x400):
-                    raise OSError("Online-only content requires recall")
-                name = os.path.abspath(path).replace("/", "\\")
+                if os.name == "nt":
+                    info = os.stat(path, follow_symlinks=False)
+                    attributes = info.st_file_attributes
+                    name = os.path.abspath(path).replace("/", "\\")
+                else:
+                    name = cygwin_windows_path(path)
                 if len(name) >= 248 and not name.startswith("\\\\?\\"):
                     name = "\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name
+                if os.name != "nt":
+                    attributes = get_attributes(name)
+                    if attributes == 0xFFFFFFFF:
+                        raise windows_error()
+                if attributes & 0x440000 or (attributes & 0x1000 and attributes & 0x400):
+                    raise OSError("Online-only content requires recall")
                 handle = create_file(name, 0x80000000, 7, None, 3, 0x00100000, None)
                 if handle == ctypes.c_void_p(-1).value:
-                    raise ctypes.WinError(ctypes.get_last_error())
+                    raise windows_error()
                 try:
-                    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-                except BaseException:
-                    close_handle(handle)
+                    if os.name == "nt":
+                        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+                    else:
+                        fd = attach_handle(os.fsencode(path), -1, handle,
+                                           getattr(os, "O_BINARY", 0), 0x80000000)
+                        if fd < 0:
+                            error = ctypes.get_errno()
+                            raise OSError(error, os.strerror(error), path)
+                except BaseException as exc:
+                    if not close_handle(handle):
+                        raise windows_error() from exc
                     raise
                 try:
                     return os.fdopen(fd, "rb")
@@ -452,21 +579,36 @@ def main():
             yield paths[index]
             index += 1
 
-    def single_file_object(paths, count):
+    def single_file_object(paths, count, size):
         first_path = next(paths)
-        try:
-            first = os.stat(first_path, follow_symlinks=False)
-            identity = (first.st_dev, first.st_ino)
-            if not first.st_ino or first.st_nlink < count:
-                return False
-            for path in paths:
-                info = os.stat(path, follow_symlinks=False)
-                if (info.st_dev, info.st_ino) != identity:
-                    return False
-            return True
-        except OSError as exc:
-            record_failure(exc.filename or first_path, exc)
+        first = allocated_info(first_path, size)
+        if first is None:
             return None
+        identity, _, links, _ = first
+        if links < count:
+            return False
+        for path in paths:
+            info = allocated_info(path, size)
+            if info is None:
+                return None
+            if info[0] != identity:
+                return False
+        return True
+
+    allocation_cache = {}
+
+    def allocated_info(path, expected_size):
+        if path not in allocation_cache:
+            try:
+                allocation_cache[path] = file_object_info(path)
+            except OSError as exc:
+                record_failure(path, exc)
+                allocation_cache[path] = None
+        info = allocation_cache[path]
+        if info is not None and info[3] != expected_size:
+            record_failure(path, OSError("File size changed during the scan"))
+            return None
+        return info
 
     def overlap(left, right, report=False):
         left_groups = memberships[left]
@@ -474,6 +616,8 @@ def main():
         i = j = 0
         size = count = left_total = right_total = one_object_bytes = 0
         left_bytes = right_bytes = 0
+        objects = {} if report else None
+        unavailable = [0, 0] if report else None
         while i < len(left_groups) and j < len(right_groups):
             left_id, left_count = left_groups[i]
             right_id, right_count = right_groups[j]
@@ -492,15 +636,28 @@ def main():
                     left_bytes += file_size * left_count
                     right_bytes += file_size * right_count
                     selected = chain(subtree_paths(left, paths), subtree_paths(right, paths))
-                    status = single_file_object(selected, left_count + right_count)
+                    status = single_file_object(selected, left_count + right_count, file_size)
                     if status:
                         one_object_bytes += file_size * matches
                     suffix = " (one local file object)" if status else (
                         " (local file identity unavailable)" if status is None else "")
                     print(f"  {file_size} bytes each{suffix}")
-                    for ident in (left, right):
+                    for side, ident in enumerate((left, right)):
                         for path in subtree_paths(ident, paths):
                             print(f"    {path!r}")
+                            info = allocated_info(path, file_size)
+                            if info is None:
+                                unavailable[side] += 1
+                                continue
+                            identity, allocated, links, _ = info
+                            entry = objects.get(identity)
+                            if entry is None:
+                                entry = [allocated, links, 0, 0, True, path, left_id]
+                                objects[identity] = entry
+                            elif (entry[0], entry[1], entry[6]) != (allocated, links, left_id):
+                                entry[4] = False
+                                record_failure(path, OSError("File object metadata changed during the scan"))
+                            entry[2 + side] += 1
                 i += 1
                 j += 1
         if report:
@@ -508,6 +665,26 @@ def main():
             if one_object_bytes:
                 print(f"  {one_object_bytes} logical bytes already share one local object per content group")
                 print(f"  {size - one_object_bytes} shared logical bytes remain outside those groups")
+            allocated = [0, 0]
+            all_links = [0, 0]
+            for entry in objects.values():
+                space, links, left_paths, right_paths, valid, path, _ = entry
+                if left_paths + right_paths > links:
+                    valid = False
+                    record_failure(path, OSError("File hard-link count changed during the scan"))
+                if not valid:
+                    unavailable[0] += left_paths
+                    unavailable[1] += right_paths
+                    continue
+                for side, count_on_side in enumerate((left_paths, right_paths)):
+                    if count_on_side:
+                        allocated[side] += space
+                    if count_on_side == links:
+                        all_links[side] += space
+            print(f"  {allocated[0]} known allocated bytes on left; {allocated[1]} on right")
+            print(f"  {all_links[0]} allocated bytes in objects with all links on left; {all_links[1]} on right")
+            if any(unavailable):
+                print(f"  Allocation or identity unavailable for {unavailable[0]} left paths; {unavailable[1]} right paths")
         return size, count, left_total, right_total
 
     def covered_by_child(parent, other, parent_total):
